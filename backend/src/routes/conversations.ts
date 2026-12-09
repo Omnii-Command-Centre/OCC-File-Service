@@ -20,6 +20,7 @@ import {
   createUpdate,
   createTimelineItem,
   createTimelineNote,
+  MondayApiError,
   BOARDS,
 } from '../services/monday-bd-service';
 import pdfParse from 'pdf-parse';
@@ -562,9 +563,21 @@ Return ONLY the JSON object, no other text.`;
         } else if (bdParsed.action === 'search') {
           const names: string[] = bdParsed.names || [];
           let crmContext = '';
+          const searchErrors: string[] = [];
           for (const name of names) {
-            const results = await searchAllBoards(name);
-            crmContext += `\n## Search: "${name}"\n${formatSearchResults(results)}`;
+            try {
+              const results = await searchAllBoards(name);
+              crmContext += `\n## Search: "${name}"\n${formatSearchResults(results)}`;
+            } catch (searchErr: any) {
+              searchErrors.push(searchErr?.message || String(searchErr));
+              console.error(`Drop to Done search failed for "${name}":`, searchErr?.message);
+              crmContext += `\n## Search: "${name}"\nSEARCH FAILED (${searchErr?.message}). Matches are UNKNOWN — do not create anything for this name; tell the user the search failed.\n`;
+            }
+          }
+
+          // If every search failed there is nothing safe to act on, so stop before any write.
+          if (names.length > 0 && searchErrors.length === names.length) {
+            throw new MondayApiError(`I couldn't search the Monday CRM, so nothing was written. ${searchErrors[0]}`);
           }
 
           const followUp = await runAgent(
@@ -602,16 +615,29 @@ Return ONLY the JSON object, no other text.`;
 
         } else if (bdParsed.action === 'create_approved' && Array.isArray(bdParsed.items)) {
           const createdItems: string[] = [];
+          const failedItems: string[] = [];
           for (const item of bdParsed.items) {
-            if (item.type === 'company') {
-              const co = await createCompany(item.fields);
-              createdItems.push(`Company: ${co?.name} (ID: ${co?.id})`);
-            } else if (item.type === 'contact') {
-              const ct = await createContact(item.fields);
-              createdItems.push(`Contact: ${ct?.name} (ID: ${ct?.id})`);
+            const label =
+              item.type === 'company'
+                ? item.fields?.name
+                : `${item.fields?.firstName ?? ''} ${item.fields?.lastName ?? ''}`.trim();
+            try {
+              if (item.type === 'company') {
+                const co = await createCompany(item.fields);
+                item._createdId = co.id;
+                createdItems.push(`Company: ${co.name} (ID: ${co.id})`);
+              } else if (item.type === 'contact') {
+                const ct = await createContact(item.fields);
+                item._createdId = ct.id;
+                createdItems.push(`Contact: ${ct.name} (ID: ${ct.id})`);
+              }
+            } catch (createErr: any) {
+              console.error(`Drop to Done create ${item.type} failed:`, createErr?.message);
+              failedItems.push(`${item.type === 'company' ? 'Company' : 'Contact'}: ${label || '(unnamed)'} — ${createErr?.message}`);
             }
           }
 
+          let linkNote = '';
           if (bdParsed.leadId) {
             const companyIds = bdParsed.items
               .filter((i: any) => i.type === 'company')
@@ -622,13 +648,29 @@ Return ONLY the JSON object, no other text.`;
               .map((i: any) => i._createdId)
               .filter(Boolean);
             if (companyIds.length > 0 || contactIds.length > 0) {
-              await updateLeadRelations(bdParsed.leadId, companyIds, contactIds);
+              try {
+                await updateLeadRelations(bdParsed.leadId, companyIds, contactIds);
+                linkNote = `\n\nLinked to lead ${bdParsed.leadId}.`;
+              } catch (linkErr: any) {
+                console.error('Drop to Done lead linking failed:', linkErr?.message);
+                linkNote = `\n\n⚠️ Items were created but could not be linked to lead ${bdParsed.leadId}: ${linkErr?.message}`;
+              }
             }
           }
 
-          assistantContent = bdParsed.message
-            ? `${bdParsed.message}\n\nCreated:\n${createdItems.map((i) => `- ${i}`).join('\n')}`
-            : `Created:\n${createdItems.map((i) => `- ${i}`).join('\n')}`;
+          const sections: string[] = [];
+          if (createdItems.length > 0) {
+            sections.push(`Created:\n${createdItems.map((i) => `- ${i}`).join('\n')}`);
+          }
+          if (failedItems.length > 0) {
+            sections.push(`⚠️ Not created (nothing was written for these):\n${failedItems.map((i) => `- ${i}`).join('\n')}`);
+          }
+          const summary = (sections.join('\n\n') || 'Nothing was created.') + linkNote;
+
+          // Only lead with the model's success message if everything actually went through.
+          assistantContent = bdParsed.message && failedItems.length === 0
+            ? `${bdParsed.message}\n\n${summary}`
+            : summary;
 
         } else if (bdParsed.action === 'update' && bdParsed.boardId && bdParsed.itemId) {
           await updateItem(bdParsed.boardId, bdParsed.itemId, bdParsed.columnValues || {});
@@ -800,7 +842,10 @@ Return ONLY the JSON object, no other text.`;
       }
     } catch (integrationErr: any) {
       console.error('Integration/agent error:', integrationErr.message);
-      assistantContent = `Error: ${integrationErr.message}`;
+      assistantContent =
+        integrationErr instanceof MondayApiError
+          ? `⚠️ ${integrationErr.message}\n\nPlease check the Monday board before trying again, so nothing is written twice.`
+          : `Error: ${integrationErr.message}`;
     }
 
     // Insert assistant message

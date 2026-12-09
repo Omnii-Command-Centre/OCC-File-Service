@@ -8,28 +8,127 @@ function getApiToken(): string {
   return token;
 }
 
-async function mondayQuery(query: string, variables?: Record<string, any>): Promise<any> {
-  const token = getApiToken();
-  const response = await fetch(MONDAY_API_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': token,
-      'API-Version': '2025-10',
-    },
-    body: JSON.stringify({ query, variables }),
-  });
+const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_ATTEMPTS = 3;
+const MAX_RETRY_WAIT_MS = 10_000;
 
-  if (!response.ok) {
-    throw new Error(`Monday.com API error: ${response.status} ${response.statusText}`);
+export class MondayApiError extends Error {
+  constructor(
+    message: string,
+    public readonly status?: number,
+    public readonly code?: string,
+    /** True when Monday rejected the request before running it (rate/complexity limits), so it is safe to retry. */
+    public readonly retryable = false,
+    public readonly retryAfterMs?: number
+  ) {
+    super(message);
+    this.name = 'MondayApiError';
+  }
+}
+
+/** Encode a JS string as a GraphQL string literal (escapes quotes, backslashes and newlines). */
+const gqlString = (value: string): string => JSON.stringify(value ?? '');
+
+function extractErrorMessages(data: any): { message: string; code?: string; retryAfterMs?: number } | null {
+  if (Array.isArray(data?.errors) && data.errors.length > 0) {
+    const first = data.errors[0];
+    const code = first?.extensions?.code;
+    const retrySeconds = first?.extensions?.retry_in_seconds;
+    return {
+      message: data.errors.map((e: any) => e?.message || JSON.stringify(e)).join('; '),
+      code,
+      retryAfterMs: typeof retrySeconds === 'number' ? retrySeconds * 1000 : undefined,
+    };
+  }
+  // Older Monday error format: { error_code, error_message, status_code }
+  if (data?.error_message || data?.error_code) {
+    return { message: data.error_message || data.error_code, code: data.error_code };
+  }
+  return null;
+}
+
+const RETRYABLE_CODES = new Set([
+  'ComplexityException',
+  'COMPLEXITY_BUDGET_EXHAUSTED',
+  'RATE_LIMIT_EXCEEDED',
+  'Rate Limit Exceeded',
+  'maxConcurrencyExceeded',
+  'IP_RATE_LIMIT_EXCEEDED',
+]);
+
+async function mondayRequest(query: string, variables?: Record<string, any>): Promise<any> {
+  const token = getApiToken();
+
+  let response: Awaited<ReturnType<typeof fetch>>;
+  try {
+    response = await fetch(MONDAY_API_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': token,
+        'API-Version': '2025-10',
+      },
+      body: JSON.stringify({ query, variables }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+  } catch (err: any) {
+    const reason = err?.name === 'TimeoutError' ? `timed out after ${REQUEST_TIMEOUT_MS / 1000}s` : err?.message;
+    throw new MondayApiError(`Could not reach Monday.com (${reason})`);
   }
 
-  const data = await response.json();
-  if (data.errors) {
-    throw new Error(`Monday.com GraphQL error: ${JSON.stringify(data.errors)}`);
+  const rawBody = await response.text();
+  let data: any = null;
+  try {
+    data = rawBody ? JSON.parse(rawBody) : null;
+  } catch {
+    data = null;
+  }
+
+  const apiError = extractErrorMessages(data);
+  const retryAfterHeader = Number(response.headers.get('retry-after'));
+  const retryAfterMs =
+    apiError?.retryAfterMs ?? (Number.isFinite(retryAfterHeader) && retryAfterHeader > 0 ? retryAfterHeader * 1000 : undefined);
+
+  if (!response.ok || apiError) {
+    const status = response.status;
+    const code = apiError?.code;
+    const retryable = status === 429 || (code !== undefined && RETRYABLE_CODES.has(code));
+    const detail = apiError?.message || rawBody.slice(0, 300) || response.statusText;
+
+    if (status === 401 || status === 403) {
+      throw new MondayApiError(`Monday.com rejected the API token (${status}): ${detail}`, status, code);
+    }
+    throw new MondayApiError(`Monday.com error${status && !response.ok ? ` (${status})` : ''}: ${detail}`, status, code, retryable, retryAfterMs);
+  }
+
+  if (!data || typeof data !== 'object') {
+    throw new MondayApiError('Monday.com returned an empty or unreadable response', response.status);
   }
 
   return data;
+}
+
+async function mondayQuery(query: string, variables?: Record<string, any>): Promise<any> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await mondayRequest(query, variables);
+    } catch (err) {
+      // Only retry when Monday refused the request outright, so a mutation is never applied twice.
+      if (!(err instanceof MondayApiError) || !err.retryable || attempt >= MAX_ATTEMPTS) {
+        throw err;
+      }
+      const waitMs = Math.min(err.retryAfterMs ?? 1000 * 2 ** (attempt - 1), MAX_RETRY_WAIT_MS);
+      console.warn(`Monday.com request limited (${err.code || err.status}); retrying in ${waitMs}ms`);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+  }
+}
+
+function requireResult<T>(value: T | null | undefined, action: string): T {
+  if (!value) {
+    throw new MondayApiError(`Monday.com did not confirm the ${action}; nothing was returned`);
+  }
+  return value;
 }
 
 // Board IDs
@@ -48,112 +147,66 @@ const GROUPS = {
 
 // --- Search functions ---
 
+type SearchRule = { column_id: string; compare_value: string[]; operator: string };
+
+async function searchBoard(boardId: string, rules: SearchRule[], includeGroup = false): Promise<any[]> {
+  if (rules.length === 0) return [];
+
+  // Rules are sent as GraphQL variables, so names containing quotes, backslashes
+  // or line breaks can't break the query, and the operator is accepted as an enum
+  // (inlined as a quoted string it was rejected by Monday's GraphQL validation).
+  const query = `
+    query ($boardId: [ID!]!, $rules: [ItemsQueryRule!]) {
+      boards(ids: $boardId) {
+        items_page(limit: 50, query_params: { rules: $rules }) {
+          items {
+            id
+            name
+            ${includeGroup ? 'group { title }' : ''}
+            column_values {
+              id
+              column { title }
+              text
+              value
+            }
+          }
+        }
+      }
+    }
+  `;
+
+  const result = await mondayQuery(query, { boardId: [boardId], rules });
+  return result.data?.boards?.[0]?.items_page?.items || [];
+}
+
 export async function searchContacts(
   name?: string,
   email?: string
 ): Promise<any[]> {
-  const rules: any[] = [];
+  const rules: SearchRule[] = [];
   if (name) {
-    rules.push({
-      column_id: 'name',
-      compare_value: [name],
-      operator: 'contains_text',
-    });
+    rules.push({ column_id: 'name', compare_value: [name], operator: 'contains_text' });
   }
   if (email) {
-    rules.push({
-      column_id: 'email_mm3nqhch',
-      compare_value: [email],
-      operator: 'contains_text',
-    });
+    rules.push({ column_id: 'email_mm3nqhch', compare_value: [email], operator: 'contains_text' });
   }
-
-  if (rules.length === 0) return [];
-
-  const query = `
-    query ($boardId: [ID!]!) {
-      boards(ids: $boardId) {
-        items_page(limit: 50, query_params: {
-          rules: ${JSON.stringify(rules).replace(/"([^"]+)":/g, '$1:')}
-        }) {
-          items {
-            id
-            name
-            column_values {
-              id
-              column { title }
-              text
-              value
-            }
-          }
-        }
-      }
-    }
-  `;
-
-  const result = await mondayQuery(query, { boardId: [BOARDS.CONTACTS] });
-  return result.data?.boards?.[0]?.items_page?.items || [];
+  return searchBoard(BOARDS.CONTACTS, rules);
 }
 
 export async function searchCompanies(name: string): Promise<any[]> {
-  const query = `
-    query ($boardId: [ID!]!) {
-      boards(ids: $boardId) {
-        items_page(limit: 50, query_params: {
-          rules: [{
-            column_id: "name",
-            compare_value: ["${name.replace(/"/g, '\\"')}"],
-            operator: contains_text
-          }]
-        }) {
-          items {
-            id
-            name
-            column_values {
-              id
-              column { title }
-              text
-              value
-            }
-          }
-        }
-      }
-    }
-  `;
-
-  const result = await mondayQuery(query, { boardId: [BOARDS.COMPANIES] });
-  return result.data?.boards?.[0]?.items_page?.items || [];
+  if (!name) return [];
+  return searchBoard(BOARDS.COMPANIES, [
+    { column_id: 'name', compare_value: [name], operator: 'contains_text' },
+  ]);
 }
 
 export async function searchLeads(name: string): Promise<any[]> {
-  const query = `
-    query ($boardId: [ID!]!) {
-      boards(ids: $boardId) {
-        items_page(limit: 50, query_params: {
-          rules: [{
-            column_id: "name",
-            compare_value: ["${name.replace(/"/g, '\\"')}"],
-            operator: contains_text
-          }]
-        }) {
-          items {
-            id
-            name
-            group { title }
-            column_values {
-              id
-              column { title }
-              text
-              value
-            }
-          }
-        }
-      }
-    }
-  `;
-
-  const result = await mondayQuery(query, { boardId: [BOARDS.LEADS] });
-  return result.data?.boards?.[0]?.items_page?.items || [];
+  if (!name) return [];
+  return searchBoard(
+    BOARDS.LEADS,
+    [{ column_id: 'name', compare_value: [name], operator: 'contains_text' }],
+    true
+  );
 }
 
 // --- Create functions ---
@@ -239,7 +292,7 @@ export async function createLead(fields: CreateLeadFields): Promise<any> {
       create_item(
         board_id: ${BOARDS.LEADS},
         group_id: "${GROUPS.LEADS}",
-        item_name: "${fields.name.replace(/"/g, '\\"')}",
+        item_name: ${gqlString(fields.name)},
         column_values: ${JSON.stringify(JSON.stringify(columnValues))}
       ) {
         id
@@ -249,7 +302,7 @@ export async function createLead(fields: CreateLeadFields): Promise<any> {
   `;
 
   const result = await mondayQuery(mutation);
-  return result.data?.create_item;
+  return requireResult(result.data?.create_item, `lead "${fields.name}"`);
 }
 
 interface CreateContactFields {
@@ -311,7 +364,7 @@ export async function createContact(fields: CreateContactFields): Promise<any> {
       create_item(
         board_id: ${BOARDS.CONTACTS},
         group_id: "${GROUPS.CONTACTS_ACTIVE}",
-        item_name: "${itemName.replace(/"/g, '\\"')}",
+        item_name: ${gqlString(itemName)},
         column_values: ${JSON.stringify(JSON.stringify(columnValues))}
       ) {
         id
@@ -321,11 +374,16 @@ export async function createContact(fields: CreateContactFields): Promise<any> {
   `;
 
   const result = await mondayQuery(mutation);
-  const item = result.data?.create_item;
+  const item = requireResult(result.data?.create_item, `contact "${itemName}"`);
 
-  if (item && fields.tags && fields.tags.length > 0) {
+  if (fields.tags && fields.tags.length > 0) {
     for (const tagName of fields.tags) {
-      await createOrGetTag(tagName, BOARDS.CONTACTS);
+      try {
+        await createOrGetTag(tagName, BOARDS.CONTACTS);
+      } catch (err: any) {
+        // The contact already exists at this point; a tag failure shouldn't report the whole create as failed.
+        console.warn(`Contact ${item.id} created but tag "${tagName}" failed:`, err?.message);
+      }
     }
   }
 
@@ -376,7 +434,7 @@ export async function createCompany(fields: CreateCompanyFields): Promise<any> {
       create_item(
         board_id: ${BOARDS.COMPANIES},
         group_id: "${groupId}",
-        item_name: "${fields.name.replace(/"/g, '\\"')}",
+        item_name: ${gqlString(fields.name)},
         column_values: ${JSON.stringify(JSON.stringify(columnValues))}
       ) {
         id
@@ -386,7 +444,7 @@ export async function createCompany(fields: CreateCompanyFields): Promise<any> {
   `;
 
   const result = await mondayQuery(mutation);
-  return result.data?.create_item;
+  return requireResult(result.data?.create_item, `company "${fields.name}"`);
 }
 
 // --- Update functions ---
@@ -410,7 +468,7 @@ export async function updateItem(
   `;
 
   const result = await mondayQuery(mutation);
-  return result.data?.change_multiple_column_values;
+  return requireResult(result.data?.change_multiple_column_values, `update of item ${itemId}`);
 }
 
 export async function updateLeadRelations(
@@ -455,10 +513,10 @@ export async function createTimelineItem(
     mutation {
       create_timeline_item(
         item_id: ${itemId},
-        custom_activity_id: "${customActivityId}",
-        title: "${title.replace(/"/g, '\\"')}",
-        content: "${summary.replace(/"/g, '\\"').replace(/\n/g, '\\n')}",
-        timestamp: "${timestamp}"
+        custom_activity_id: ${gqlString(customActivityId)},
+        title: ${gqlString(title)},
+        content: ${gqlString(summary)},
+        timestamp: ${gqlString(timestamp)}
       ) {
         id
       }
@@ -466,7 +524,7 @@ export async function createTimelineItem(
   `;
 
   const result = await mondayQuery(mutation);
-  return result.data?.create_timeline_item;
+  return requireResult(result.data?.create_timeline_item, `activity on item ${itemId}`);
 }
 
 export async function createTimelineNote(
@@ -477,7 +535,7 @@ export async function createTimelineNote(
     mutation {
       create_timeline_note(
         item_id: ${itemId},
-        content: "${content.replace(/"/g, '\\"').replace(/\n/g, '\\n')}"
+        content: ${gqlString(content)}
       ) {
         id
       }
@@ -485,7 +543,7 @@ export async function createTimelineNote(
   `;
 
   const result = await mondayQuery(mutation);
-  return result.data?.create_timeline_note;
+  return requireResult(result.data?.create_timeline_note, `note on item ${itemId}`);
 }
 
 export async function getCustomActivities(): Promise<any[]> {
@@ -538,7 +596,7 @@ export async function createOrGetTag(
 ): Promise<{ id: number; name: string }> {
   const mutation = `
     mutation {
-      create_or_get_tag(tag_name: "${tagName.replace(/"/g, '\\"')}", board_id: ${boardId}) {
+      create_or_get_tag(tag_name: ${gqlString(tagName)}, board_id: ${boardId}) {
         id
         name
       }
@@ -559,7 +617,7 @@ export async function createUpdate(
     mutation {
       create_update(
         item_id: ${itemId},
-        body: "${body.replace(/"/g, '\\"').replace(/\n/g, '\\n')}"
+        body: ${gqlString(body)}
       ) {
         id
       }
@@ -567,7 +625,7 @@ export async function createUpdate(
   `;
 
   const result = await mondayQuery(mutation);
-  return result.data?.create_update;
+  return requireResult(result.data?.create_update, `update on item ${itemId}`);
 }
 
 // --- Batch search for deduplication ---
